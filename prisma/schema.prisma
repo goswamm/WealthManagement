@@ -1,0 +1,591 @@
+// WealthLifecycle - Database Schema
+//
+// Design notes:
+// - Country / residency / account-category CODES are free-form strings, not enums.
+//   The authoritative catalog of valid codes per country lives in the TypeScript
+//   Jurisdiction Config Engine (src/config/jurisdictions), so a new country or a
+//   new account type (e.g. adding "IN_PPF") never requires a schema migration.
+//   Application-layer Zod validation cross-checks these codes against the engine.
+// - Multi-tenant isolation is enforced two ways: every row that belongs to a
+//   family is reachable from `family_group_id`, and Postgres Row-Level Security
+//   policies (see prisma/sql/rls_policies.sql) restrict reads/writes to rows
+//   whose family_group_id is in the caller's session membership set. Prisma
+//   itself does not manage RLS, so policies are applied as a raw-SQL migration.
+// - Money fields use Decimal(18,4) to avoid floating point drift; currency
+//   conversion happens in the application layer via FxRate history.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Identity, tenancy & jurisdiction
+// ---------------------------------------------------------------------------
+
+model User {
+  id                   String   @id @default(cuid())
+  email                String   @unique
+  name                 String
+  passwordHash         String
+  primaryCurrencyCode  String
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  primaryCurrency      Currency               @relation(fields: [primaryCurrencyCode], references: [code])
+  memberships          FamilyMembership[]
+  jurisdictionProfiles JurisdictionProfile[]
+  assetOwnerships      AssetOwner[]
+  alertRecipientOf     AlertSchedule[]
+
+  @@map("users")
+}
+
+model FamilyGroup {
+  id               String   @id @default(cuid())
+  name             String
+  baseCurrencyCode String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  baseCurrency  Currency           @relation(fields: [baseCurrencyCode], references: [code])
+  memberships   FamilyMembership[]
+  assets        Asset[]
+  liabilities   Liability[]
+  beneficiaries Beneficiary[]
+
+  @@map("family_groups")
+}
+
+enum FamilyRole {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+  ADVISOR
+}
+
+model FamilyMembership {
+  id            String     @id @default(cuid())
+  userId        String
+  familyGroupId String
+  role          FamilyRole @default(MEMBER)
+  createdAt     DateTime   @default(now())
+
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  familyGroup FamilyGroup @relation(fields: [familyGroupId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, familyGroupId])
+  @@index([familyGroupId])
+  @@map("family_memberships")
+}
+
+/// ISO 3166-1 alpha-2 country reference. Presence here does not imply the
+/// Jurisdiction Config Engine has a plugin for it yet - `isSupported` tracks that.
+model Country {
+  code                String   @id // e.g. "US", "GB", "IN"
+  name                String
+  defaultCurrencyCode String
+  isSupported         Boolean  @default(false)
+
+  defaultCurrency      Currency               @relation(fields: [defaultCurrencyCode], references: [code])
+  jurisdictionProfiles JurisdictionProfile[]
+  assets               Asset[]
+  realEstateDetails    RealEstateDetail[]
+  beneficiaries        Beneficiary[]
+  taxLiabilities       TaxLiability[]
+
+  @@map("countries")
+}
+
+model Currency {
+  code          String @id // ISO 4217, e.g. "USD", "GBP", "INR"
+  name          String
+  symbol        String
+  decimalPlaces Int    @default(2)
+
+  users            User[]
+  familyGroups     FamilyGroup[]
+  countriesDefault Country[]
+  assets           Asset[]
+  liabilities      Liability[]
+  valuations       AssetValuation[]
+  yieldEvents      YieldEvent[]
+  fxRatesAsBase    FxRate[]         @relation("FxRateBase")
+  fxRatesAsQuote   FxRate[]         @relation("FxRateQuote")
+
+  @@map("currencies")
+}
+
+/// Daily (or as-available) FX rate: 1 unit of baseCurrency = `rate` units of quoteCurrency.
+model FxRate {
+  id                String   @id @default(cuid())
+  baseCurrencyCode  String
+  quoteCurrencyCode String
+  rateDate          DateTime @db.Date
+  rate              Decimal  @db.Decimal(18, 8)
+  source            String   @default("MANUAL") // MANUAL, ECB, OPEN_EXCHANGE_RATES, ...
+  createdAt         DateTime @default(now())
+
+  baseCurrency  Currency @relation("FxRateBase", fields: [baseCurrencyCode], references: [code])
+  quoteCurrency Currency @relation("FxRateQuote", fields: [quoteCurrencyCode], references: [code])
+
+  @@unique([baseCurrencyCode, quoteCurrencyCode, rateDate])
+  @@index([rateDate])
+  @@map("fx_rates")
+}
+
+/// A user's residency/tax status in a given country over a time window.
+/// residencyStatusCode is resolved against JurisdictionConfig.residencyStatuses,
+/// e.g. "NRI", "OCI", "UK_RESIDENT_NON_DOM", "US_RESIDENT_ALIEN".
+model JurisdictionProfile {
+  id                   String    @id @default(cuid())
+  userId               String
+  countryCode          String
+  residencyStatusCode  String
+  isPrimary            Boolean   @default(false)
+  effectiveFrom        DateTime  @db.Date
+  effectiveTo          DateTime? @db.Date
+  notes                String?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  country        Country         @relation(fields: [countryCode], references: [code])
+  taxIdentifiers TaxIdentifier[]
+
+  @@index([userId])
+  @@index([countryCode, residencyStatusCode])
+  @@map("jurisdiction_profiles")
+}
+
+enum TaxIdType {
+  SSN
+  ITIN
+  NI_NUMBER
+  PAN
+  AADHAAR
+  TIN
+  OTHER
+}
+
+/// Government tax identifiers. `valueEncrypted` should hold ciphertext produced
+/// by the application layer (envelope encryption); never store raw PII in plaintext.
+model TaxIdentifier {
+  id                    String    @id @default(cuid())
+  jurisdictionProfileId String
+  idType                TaxIdType
+  valueEncrypted        String
+  valueLast4            String?
+  issuingCountryCode    String
+  createdAt             DateTime  @default(now())
+
+  jurisdictionProfile JurisdictionProfile @relation(fields: [jurisdictionProfileId], references: [id], onDelete: Cascade)
+
+  @@map("tax_identifiers")
+}
+
+// ---------------------------------------------------------------------------
+// Assets
+// ---------------------------------------------------------------------------
+
+enum AssetClass {
+  CASH
+  FIXED_DEPOSIT
+  EQUITY
+  MUTUAL_FUND
+  BOND
+  REAL_ESTATE
+  RETIREMENT_ACCOUNT
+  GOLD_SGB
+  PRIVATE_BUSINESS
+  INSURANCE
+  CRYPTO
+  OTHER
+}
+
+enum AssetStatus {
+  ACTIVE
+  DISPOSED
+  MATURED
+  INHERITED
+}
+
+model Asset {
+  id                  String      @id @default(cuid())
+  familyGroupId       String
+  countryCode         String // situs / booking country of the asset
+  assetClass          AssetClass
+  accountCategoryCode String? // resolved via JurisdictionConfig.accountCategories, e.g. "UK_ISA", "IN_NRE"
+  name                String
+  currencyCode        String
+  acquisitionDate     DateTime    @db.Date
+  acquisitionCost     Decimal     @db.Decimal(18, 4)
+  currentValue        Decimal     @db.Decimal(18, 4)
+  currentValueDate    DateTime    @db.Date
+  status              AssetStatus @default(ACTIVE)
+  disposalDate        DateTime?   @db.Date
+  disposalValue       Decimal?    @db.Decimal(18, 4)
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+
+  familyGroup        FamilyGroup               @relation(fields: [familyGroupId], references: [id], onDelete: Cascade)
+  country            Country                   @relation(fields: [countryCode], references: [code])
+  currency           Currency                  @relation(fields: [currencyCode], references: [code])
+  owners             AssetOwner[]
+  valuations         AssetValuation[]
+  yieldEvents        YieldEvent[]
+  taxLiabilities     TaxLiability[]
+  realEstateDetail   RealEstateDetail?
+  liabilities        Liability[]
+  nomineeAllocations AssetNomineeAllocation[]
+
+  @@index([familyGroupId])
+  @@index([countryCode])
+  @@map("assets")
+}
+
+/// Supports joint/fractional ownership within a family (e.g. spouses holding
+/// a UK property 50/50, or a US brokerage account jointly with rights of survivorship).
+model AssetOwner {
+  id               String  @id @default(cuid())
+  assetId          String
+  userId           String
+  ownershipPercent Decimal @db.Decimal(5, 2)
+
+  asset Asset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, userId])
+  @@map("asset_owners")
+}
+
+enum ValuationSource {
+  MANUAL
+  API_MARKET_DATA
+  APPRAISAL
+  BROKER_STATEMENT
+}
+
+model AssetValuation {
+  id            String          @id @default(cuid())
+  assetId       String
+  valuationDate DateTime        @db.Date
+  value         Decimal         @db.Decimal(18, 4)
+  currencyCode  String
+  source        ValuationSource @default(MANUAL)
+  createdAt     DateTime        @default(now())
+
+  asset    Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  currency Currency @relation(fields: [currencyCode], references: [code])
+
+  @@index([assetId, valuationDate])
+  @@map("asset_valuations")
+}
+
+enum YieldEventType {
+  DIVIDEND
+  INTEREST
+  RENTAL_INCOME
+  CAPITAL_GAIN_DISTRIBUTION
+}
+
+model YieldEvent {
+  id           String         @id @default(cuid())
+  assetId      String
+  eventType    YieldEventType
+  eventDate    DateTime       @db.Date
+  amount       Decimal        @db.Decimal(18, 4)
+  currencyCode String
+  taxWithheld  Decimal?       @db.Decimal(18, 4)
+  createdAt    DateTime       @default(now())
+
+  asset    Asset    @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  currency Currency @relation(fields: [currencyCode], references: [code])
+
+  @@index([assetId, eventDate])
+  @@map("yield_events")
+}
+
+enum TaxLiabilityType {
+  CAPITAL_GAINS
+  INCOME
+  PFIC_1291
+  ESTATE_DUTY
+  WEALTH_TAX
+  OTHER
+}
+
+enum TaxLiabilityStatus {
+  ESTIMATED
+  FILED
+  PAID
+}
+
+model TaxLiability {
+  id              String             @id @default(cuid())
+  assetId         String
+  countryCode     String
+  taxYear         Int
+  taxType         TaxLiabilityType
+  amountEstimated Decimal            @db.Decimal(18, 4)
+  amountPaid      Decimal?           @db.Decimal(18, 4)
+  status          TaxLiabilityStatus @default(ESTIMATED)
+  notes           String?
+
+  asset   Asset   @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  country Country @relation(fields: [countryCode], references: [code])
+
+  @@index([assetId, taxYear])
+  @@map("tax_liabilities")
+}
+
+// ---------------------------------------------------------------------------
+// Real estate & debt
+// ---------------------------------------------------------------------------
+
+enum PropertyType {
+  RESIDENTIAL_PRIMARY
+  RESIDENTIAL_BUY_TO_LET
+  COMMERCIAL
+  LAND
+}
+
+model RealEstateDetail {
+  id                      String       @id @default(cuid())
+  assetId                 String       @unique
+  propertyType            PropertyType
+  addressLine1            String
+  addressLine2            String?
+  city                    String
+  region                  String?
+  postalCode              String?
+  countryCode             String
+  purchasePrice           Decimal      @db.Decimal(18, 4)
+  purchaseDate            DateTime     @db.Date
+  isLeasehold             Boolean      @default(false)
+  leaseholdExpiryDate     DateTime?    @db.Date
+  propertyTaxAnnualAmount Decimal?     @db.Decimal(18, 4)
+  propertyTaxCurrencyCode String?
+  rentalIncomeMonthly     Decimal?     @db.Decimal(18, 4)
+  createdAt               DateTime     @default(now())
+  updatedAt               DateTime     @updatedAt
+
+  asset          Asset           @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  country        Country         @relation(fields: [countryCode], references: [code])
+  alertSchedules AlertSchedule[]
+
+  @@map("real_estate_details")
+}
+
+enum LiabilityType {
+  MORTGAGE
+  HELOC
+  BRIDGING_LOAN
+  PERSONAL_LOAN
+  OTHER
+}
+
+enum InterestRateType {
+  FIXED
+  VARIABLE
+  TRACKER
+  HYBRID
+}
+
+enum LiabilityStatus {
+  ACTIVE
+  PAID_OFF
+  DEFAULTED
+  REFINANCED
+}
+
+/// A mortgage/HELOC/bridging loan. `linkedAssetId` is set when the debt is
+/// secured against a specific RealEstateDetail-backed Asset; nullable for
+/// unsecured personal loans.
+model Liability {
+  id                  String           @id @default(cuid())
+  familyGroupId       String
+  linkedAssetId       String?
+  liabilityType       LiabilityType
+  lenderName          String
+  accountNumberMasked String?
+  currencyCode        String
+  principalAmount     Decimal          @db.Decimal(18, 4)
+  outstandingBalance  Decimal          @db.Decimal(18, 4)
+  interestRateType    InterestRateType
+  interestRatePercent Decimal          @db.Decimal(6, 3)
+  fixedRateExpiryDate DateTime?        @db.Date // teaser/fixed-rate cliff
+  rateResetDate       DateTime?        @db.Date // next variable/tracker reset
+  tenureMonths        Int
+  originationDate     DateTime         @db.Date
+  maturityDate        DateTime         @db.Date
+  monthlyPayment      Decimal          @db.Decimal(18, 4)
+  status              LiabilityStatus  @default(ACTIVE)
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  familyGroup         FamilyGroup         @relation(fields: [familyGroupId], references: [id], onDelete: Cascade)
+  linkedAsset         Asset?              @relation(fields: [linkedAssetId], references: [id])
+  currency            Currency            @relation(fields: [currencyCode], references: [code])
+  amortizationEntries AmortizationEntry[]
+  alertSchedules      AlertSchedule[]
+
+  @@index([familyGroupId])
+  @@index([linkedAssetId])
+  @@map("liabilities")
+}
+
+model AmortizationEntry {
+  id               String   @id @default(cuid())
+  liabilityId      String
+  paymentNumber    Int
+  paymentDate      DateTime @db.Date
+  principalPortion Decimal  @db.Decimal(18, 4)
+  interestPortion  Decimal  @db.Decimal(18, 4)
+  remainingBalance Decimal  @db.Decimal(18, 4)
+
+  liability Liability @relation(fields: [liabilityId], references: [id], onDelete: Cascade)
+
+  @@unique([liabilityId, paymentNumber])
+  @@index([liabilityId, paymentDate])
+  @@map("amortization_entries")
+}
+
+// ---------------------------------------------------------------------------
+// Estate planning: beneficiaries, nominees & allocations
+// ---------------------------------------------------------------------------
+
+enum BeneficiaryType {
+  INDIVIDUAL
+  TRUST
+  CHARITY
+  ESTATE
+}
+
+enum RelationshipType {
+  SPOUSE
+  CHILD
+  PARENT
+  SIBLING
+  OTHER_FAMILY
+  FRIEND
+  TRUST
+  CHARITY
+  OTHER
+}
+
+model Beneficiary {
+  id               String           @id @default(cuid())
+  familyGroupId    String
+  beneficiaryType  BeneficiaryType
+  fullName         String
+  relationshipType RelationshipType
+  email            String?
+  phone            String?
+  countryCode      String?
+  dateOfBirth      DateTime?        @db.Date
+  taxIdTag         String? // free-text tag, e.g. "PAN:ABCDE1234F" - masked/looked up via TaxIdentifier in full impl
+  notes            String?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  familyGroup FamilyGroup               @relation(fields: [familyGroupId], references: [id], onDelete: Cascade)
+  country     Country?                  @relation(fields: [countryCode], references: [code])
+  allocations AssetNomineeAllocation[]
+
+  @@index([familyGroupId])
+  @@map("beneficiaries")
+}
+
+/// Distinguishes India's "Nominee" (temporary legal custodian, not beneficial
+/// owner) from beneficial-ownership roles used across US/UK/India.
+enum AllocationRole {
+  NOMINEE
+  BENEFICIARY
+  CONTINGENT_BENEFICIARY
+  LEGAL_HEIR
+}
+
+/// Percentage split of a single asset's distribution across beneficiaries.
+/// Application-layer validation (see src/lib/beneficiary-allocation.ts) enforces
+/// that, per (assetId, allocationRole == BENEFICIARY), percentages sum to 100,
+/// and independently that CONTINGENT_BENEFICIARY rows sum to 100 per priorityOrder tier.
+/// A DB-level trigger mirroring the same rule is provided in prisma/sql/rls_policies.sql
+/// as defense in depth.
+model AssetNomineeAllocation {
+  id                String         @id @default(cuid())
+  assetId           String
+  beneficiaryId     String
+  allocationRole    AllocationRole
+  allocationPercent Decimal        @db.Decimal(5, 2)
+  priorityOrder     Int            @default(0) // ordering among CONTINGENT_BENEFICIARY tiers
+  legalBasisNote    String? // e.g. "Nominee only - not beneficial owner under Indian Succession Act"
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  asset       Asset       @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  beneficiary Beneficiary @relation(fields: [beneficiaryId], references: [id], onDelete: Cascade)
+
+  @@unique([assetId, beneficiaryId, allocationRole, priorityOrder])
+  @@index([assetId])
+  @@map("asset_nominee_allocations")
+}
+
+// ---------------------------------------------------------------------------
+// Alerting
+// ---------------------------------------------------------------------------
+
+enum AlertType {
+  FIXED_RATE_EXPIRY
+  TEASER_RATE_CLIFF
+  LOAN_MATURITY
+  LEASEHOLD_EXPIRY
+  CUSTOM
+}
+
+enum AlertStatus {
+  PENDING
+  SENT
+  ACKNOWLEDGED
+  DISMISSED
+}
+
+enum AlertChannel {
+  EMAIL
+  PUSH
+  SMS
+  IN_APP
+}
+
+/// One row per (event, lead-time) pair, e.g. a mortgage with a fixed-rate
+/// expiry generates four rows at 180/90/30/7 days out. Generated by
+/// src/lib/mortgage-alerts.ts and swept daily by a scheduled job (BullMQ /
+/// Celery / pg_cron) that flips PENDING -> SENT once scheduledFireDate <= now.
+model AlertSchedule {
+  id                 String       @id @default(cuid())
+  liabilityId        String?
+  realEstateDetailId String?
+  alertType          AlertType
+  triggerDate        DateTime     @db.Date // the underlying event date
+  leadTimeDays       Int
+  scheduledFireDate  DateTime     @db.Date // triggerDate - leadTimeDays
+  status             AlertStatus  @default(PENDING)
+  channel            AlertChannel @default(EMAIL)
+  recipientUserId    String
+  sentAt             DateTime?
+  createdAt          DateTime     @default(now())
+
+  liability        Liability?        @relation(fields: [liabilityId], references: [id], onDelete: Cascade)
+  realEstateDetail RealEstateDetail? @relation(fields: [realEstateDetailId], references: [id], onDelete: Cascade)
+  recipient        User              @relation(fields: [recipientUserId], references: [id], onDelete: Cascade)
+
+  @@index([status, scheduledFireDate])
+  @@index([liabilityId])
+  @@index([realEstateDetailId])
+  @@map("alert_schedules")
+}
